@@ -1,35 +1,36 @@
-# 从一封 HTML 邮件到 root 命令执行：CyberPanel <=3.0.0 无需认证远程1-Click RCE漏洞
+# One-Click Remote Code Execution as Root in CyberPanel Webmail
 
-*本漏洞在八月经过项目作者申请编号后，GitHub的CNA迟迟没有分配CVE编号。经过四个月后我决定在此披露*
+**English** · [简体中文](./README_zh.md)
 
+In a test environment running **CyberPanel 3.0.0 (build 1)**, opening a single HTML email in CyberPanel’s built-in webmail client led to remote code execution (RCE) as `root`. The sender needed no CyberPanel account. The recipient had to be signed in and have permission to manage the affected website. Opening the message was the only interaction required.
 
-CyberPanel 把网站、邮箱和服务器配置集成在同一个控制面板中。在 CyberPanel 3.0.0（build 1）的测试环境中，一封外部 HTML 邮件可以串联两处漏洞：**内置 Webmail 的存储型 XSS，以及 SSH 密码修改功能中的命令注入**。已登录的用户打开邮件后，浏览器可能执行邮件中的脚本。如果该会话有权管理目标网站，脚本发起的请求就能进入存在命令注入的后台逻辑，并以 `root` 权限执行命令。
+The email triggered **stored cross-site scripting (XSS)** in Webmail. A second vulnerability, **command injection in the SSH password change feature**, allowed commands to run on the server. Both flaws arose from how CyberPanel handled untrusted input. The browser rendered the message body as trusted HTML, and the server incorporated the password into a shell command.
 
-这条链的关键是两次对输入的解释。第一次发生在浏览器中，邮件正文被当作可信 HTML 渲染。第二次发生在服务器上，密码字段被拼进 Shell 命令。下面沿着数据流分析这两处问题。
+> **Disclosure note.** The project maintainer requested a CVE ID in August. Four months later, GitHub’s CVE Numbering Authority (CNA) had yet to assign one, so I decided to publish this report.
 
-## 一、Webmail 存储型 XSS
+## 1. Stored XSS in Webmail
 
-### 邮件正文从哪里进入页面
+### How the message body reaches the browser
 
-HTML 邮件到达后会保存在邮箱中。用户打开邮件时，Webmail 通过 IMAP 读取原始邮件，解析出 HTML 正文，再调用 `sanitize_html()` 清理内容。后台把处理结果放入 `body_html` 字段，由前端取出并渲染。
+When the recipient opens a message, Webmail retrieves it over IMAP, extracts the HTML body, and passes it through `sanitize_html()`. The API returns the result in the `body_html` field.
 
 ```text
-邮箱中的原始邮件
-  → IMAP 读取与邮件解析
-  → sanitize_html() 清理 HTML 正文
-  → API 返回 body_html
-  → AngularJS 将正文插入面板页面
+Message stored in the mailbox
+  → Webmail retrieves the message over IMAP and parses it
+  → sanitize_html() processes the HTML body
+  → The API returns body_html
+  → AngularJS inserts the body into the panel page
 ```
 
-这里的 `body_html` 来自外部发件人。邮件经过存储、解析和 JSON 序列化后，正文的来源依然没有改变。决定脚本能否执行的环节，是最后一步的 HTML 渲染。
+The sender still controls the content of `body_html` after storage, parsing, and JSON serialization. Whether a script can run depends on how the browser interprets the HTML at the last step.
 
-### 正则过滤与浏览器解析之间的差异
+### Where the filter and the browser disagree
 
-`sanitize_html()` 位于 `webmail/services/email_parser.py`。它使用正则表达式删除预先列出的危险标签、事件属性和 URL 写法。正则直接匹配原始字符，而浏览器会先按 HTML 语法把字符解析成标签、属性和节点，并对某些不规范的标记进行容错处理。
+In `webmail/services/email_parser.py`, `sanitize_html()` uses regular expressions to remove a predefined set of dangerous tags, event attributes, and URL patterns. The expressions match characters in the source text. The browser parses those characters into elements and attributes, applying HTML error recovery rules along the way.
 
-这会产生一个具体的差异：**一段正文可能没有匹配过滤器预期的属性写法，却仍被浏览器解析为有效的事件属性。** 因此，验证过滤效果时，除了检查清理后的字符串，还应检查浏览器最终构建的节点及其属性。基于 HTML 解析器的白名单净化器可以在解析后的结构上决定哪些元素、属性和 URL 协议允许保留。[OWASP XSS 防护指南](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html)
+**The browser can recognize a valid event handler even when the filter fails to recognize the attribute.** A review of the sanitized string alone can miss this difference. The resulting DOM nodes and their attributes show what the browser actually understood. A parser-based sanitizer can apply an allowlist of elements, attributes, and URL schemes to that structure. See the [OWASP XSS Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html).
 
-前端的关键代码位于 `webmail/static/webmail/webmail.js`。下面摘出 HTML 正文分支：
+The HTML branch in `webmail/static/webmail/webmail.js` marks the API response as trusted.
 
 ```javascript
 var html = data.message.body_html || '';
@@ -39,17 +40,17 @@ if (html) {
 }
 ```
 
-模板再把 `trustedBody` 绑定到正文容器：
+The template binds `trustedBody` to the message container.
 
 ```html
 <div class="wm-read-body" ng-bind-html="trustedBody"></div>
 ```
 
-`$sce.trustAsHtml()` 的作用是告诉 AngularJS，调用方已经信任这段 HTML。这里直接把后台返回的正文交给它，相当于把渲染安全完全交给前面的 `sanitize_html()`。一旦过滤遗漏了可执行内容，正文就会带着这些内容进入浏览器的 HTML 解析流程。
+Calling `$sce.trustAsHtml()` tells AngularJS that the caller already trusts the HTML. This leaves `sanitize_html()` responsible for removing executable content before it reaches the browser.
 
-### CSP 为什么没有拦住脚本
+### Why Content Security Policy did not block the script
 
-`CyberCP/secMiddleware.py` 中还存在一个独立的配置问题。中间件多次对同一个 `Content-Security-Policy` 响应头赋值。用简化代码表示，其行为如下：
+A separate configuration issue in `CyberCP/secMiddleware.py` affected the policy the browser received. In simplified form, the middleware assigned a value to the same response header four times.
 
 ```python
 response["Content-Security-Policy"] = script_policy
@@ -58,21 +59,21 @@ response["Content-Security-Policy"] = font_policy
 response["Content-Security-Policy"] = style_policy
 ```
 
-对同一个响应头键反复赋值会覆盖先前的值。这里最后写入的是样式规则，因此浏览器收到的策略缺少前面配置的脚本限制。有效的脚本策略原本可以在净化器发生遗漏时拦截内联事件处理器。检查这类配置时，应直接断言最终响应头包含预期指令，因为代码中出现了 `script-src` 并不能保证它出现在响应里。[OWASP 内容安全策略指南](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)
+Each assignment overwrote the previous value. Only the style policy reached the browser. The earlier script restrictions, which could have blocked inline event handlers, were missing. Checking the final response header reveals whether directives such as `script-src` actually reach the client. See the [OWASP Content Security Policy Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html).
 
-### 为什么 Webmail 的 XSS 能影响控制面板
+### Why the XSS affected the control panel
 
-Webmail 和管理面板共享相同的协议、主机和端口，在浏览器看来属于同一个来源。脚本在 Webmail 页面中执行后，可以向面板发起同源请求，浏览器会按正常的会话规则携带 Cookie。即使会话 Cookie 设置了 `HttpOnly`，浏览器仍会在符合条件的请求中附带它。
+Webmail and the control panel shared the same scheme, host, and port. The browser therefore treated them as a single origin. Requests from Webmail to the panel carried the recipient’s session cookies under the browser’s usual cookie rules. Even an `HttpOnly` cookie travels with eligible requests, although JavaScript cannot read its value.
 
-外部发件人因此可以借用收件人已有的登录会话。触发点是用户打开邮件正文，无需再点击正文里的链接。请求能够执行哪些操作，仍由面板根据当前用户的权限判断。
+The script ran when the recipient opened the message. There was no need to click a link in the email. The panel still checked each request against the signed-in user’s permissions.
 
-## 二、后台命令注入与远程代码执行
+## 2. Server-side command injection and remote code execution
 
-### 授权检查之后，密码进入了哪里
+### What happens after authorization
 
-`websiteFunctions/website.py` 中的 `saveSSHAccessChanges()` 用于修改网站对应系统账户的 SSH 密码。后台首先检查当前用户是否有权管理目标网站。通过检查后，后台从网站记录中读取系统账户名，再把账户名和请求中的密码拼接成一条 Shell 命令。
+In `websiteFunctions/website.py`, `saveSSHAccessChanges()` changes the SSH password for the system account associated with a website. It first checks whether the current user can manage that website. It then reads the account name from the website record and combines it with the submitted password in a shell command.
 
-下面用伪代码表示关键数据流：
+The following pseudocode summarizes the data flow.
 
 ```python
 site = get_site_from_request(request)
@@ -85,29 +86,29 @@ command = build_shell_command(account, password)
 privileged_executor.run(command)
 ```
 
-这里有两个不同的判断。`require_site_access()` 决定用户能否管理这个网站。后续代码则需要保证用户提交的密码始终作为数据处理。即使网站授权检查按预期工作，直接拼接命令仍会把用户输入交给 Shell 解释。
+`require_site_access()` establishes who can manage the website. The code that follows must also keep the password separate from shell syntax. The permission check can succeed exactly as intended while the shell still interprets part of the password as a command.
 
-### 字段类型检查为什么重要
+### Why the password field’s type mattered
 
-请求体经过 JSON 解析后，字段值可以是字符串、数字、数组、对象或 `null`。密码修改功能只需要接收字符串，但这个接口没有在入口处明确约束类型。通用中间件会根据值的类型采用不同的检查方式，对结构化输入的检查存在遗漏。
+A JSON field can hold a string, number, array, object, boolean, or `null`. The password change feature expected a string, but the endpoint did not enforce that type. The shared middleware applied different checks to different types and did not fully account for structured values.
 
-问题在于，中间件看到的是 **JSON 解析后的值**，执行层接收到的却是 **字符串格式化后的命令**。非字符串值可能在中间件里按容器处理，到了命令构造环节又被隐式转成文本。这种转换改变了输入的表示方式，也让前一层检查与后一层实际执行的内容产生差异。
+The middleware inspected **the parsed JSON value**. The execution service received **a formatted command string**. A value that the middleware treated as a container could become text during command construction. As a result, the checks and the shell operated on different representations of the same input.
 
-更根本的问题是调用方式。密码和命令语法出现在同一段文本里，Shell 就可能把输入的一部分解释成额外操作。在测试环境中，命令经由 `ProcessUtilities.executioner()` 交给高权限服务处理，服务端执行结果确认了 `root` 权限。
+The underlying problem was that the password and shell syntax shared one string. In the test environment, `ProcessUtilities.executioner()` passed the command to a privileged service. Server-side evidence confirmed that the command ran as `root`.
 
-### 两处漏洞如何形成完整链条
+### How the two vulnerabilities combined
 
 ```text
-外部 HTML 邮件
-  → 用户在已登录的 Webmail 中打开正文
-  → 脚本借用当前面板会话发出请求
-  → 后台检查该用户对目标网站的权限
-  → 密码字段进入 Shell 命令构造逻辑
-  → 高权限服务执行命令
+HTML email from an external sender
+  → A signed-in recipient opens the message in Webmail
+  → The script sends a request under the recipient’s panel session
+  → The panel checks the recipient’s permissions for the website
+  → The server incorporates the password into a shell command
+  → A privileged service runs the command
 ```
 
-这条链有明确的权限前提：收件人必须处于已登录状态，且其会话有权管理目标网站。拥有网站管理权限的普通用户也可能满足这一条件。Webmail XSS 使外部邮件获得面板会话的操作能力，后台命令注入则把网站管理权限扩大为服务器级命令执行。
+The recipient could be a regular panel user with permission to manage the website. The XSS allowed the message to trigger actions within that user’s existing permissions. The command injection extended the impact of those actions to the server itself.
 
-验证时也应区分两段证据。面板访问日志可以确认请求抵达了密码修改功能。命令是否真正执行、以哪个系统身份执行，则要看服务端进程记录或测试产物的属主。仅凭 HTTP `200` 无法得出 `root` 执行的结论。
+Panel access logs can establish that a request reached the password change endpoint. An HTTP `200` response alone cannot establish that a command ran as `root`. That conclusion requires separate evidence from the server, such as process records or the ownership of files created during the test.
 
-*本文讨论的端到端验证范围为 CyberPanel 3.0.0（build 1）。*
+*The original report lists CyberPanel versions up to and including 3.0.0 as affected. End-to-end testing covered CyberPanel 3.0.0 (build 1) only.*
